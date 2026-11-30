@@ -1,0 +1,7 @@
+out/
+out-sample/
+board-sample.json
+board.json
+summary.json
+*.log
+node_modules/
