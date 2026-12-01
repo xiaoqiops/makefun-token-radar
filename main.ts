@@ -1,4 +1,4 @@
-// Token Radar v1 entrypoint (Node 22, standard library only).
+// Token Radar v3 entrypoint (Node 22, standard library only).
 //
 // Reads the sealed snapshot from /input/snapshot.json (or --input <file|dir>),
 // scores it with lib/model.ts, writes the ranked board to /output/board.json,
@@ -135,20 +135,20 @@ const constants = radar?.model?.constants ?? null;
 if (constants === null || typeof constants !== 'object') {
   fail('lib/model.ts buildRadar returned no model.constants: refusing to write data.js with a made-up formula');
 }
-const tests = radar?.model?.tests ?? { loo: null, walkForward: null, brier: null };
+const tests = radar?.model?.tests ?? { loo: null, walkForward: null, interval_calibration: null, brier: null };
 const modelName = radar?.model?.name ?? radar?.version ?? 'radar-1';
 
 const live = Array.isArray(radar?.live) && radar.live.length > 0
-  ? radar.live.map((p: any) => ({ slug: p.slug, name: p.name, symbol: p.symbol ?? null, mcap_usd: p.mcap_usd ?? null }))
+  ? radar.live.map((p: any) => ({ slug: p.slug, name: p.name, symbol: p.symbol ?? null, mcap_usd: p.mcap_usd ?? null, tvl_usd: p.tvl_usd ?? null, change_7d: typeof p.change_7d === 'number' ? p.change_7d : null }))
   : (snapshot.protocols as any[])
       .filter((p: any) => !(p.mcap_usd === null && p.gecko_id === null && p.symbol === null) && p.category !== 'CEX')
       .sort((a: any, b: any) => (b.mcap_usd ?? 0) - (a.mcap_usd ?? 0) || b.tvl_usd - a.tvl_usd)
       .slice(0, 24)
-      .map((p: any) => ({ slug: p.slug, name: p.name, symbol: p.symbol ?? null, mcap_usd: p.mcap_usd ?? null }));
+      .map((p: any) => ({ slug: p.slug, name: p.name, symbol: p.symbol ?? null, mcap_usd: p.mcap_usd ?? null, tvl_usd: p.tvl_usd ?? null, change_7d: typeof p.change_7d === 'number' ? p.change_7d : null }));
 
 const radarOut = {
-  version: radar?.version ?? 'v2',
-  model: { name: modelName, constants, tests: { loo: tests.loo ?? null, walkForward: tests.walkForward ?? null, brier: tests.brier ?? null } },
+  version: radar?.version ?? 'radar-v3',
+  model: { name: modelName, constants, tests: { loo: tests.loo ?? null, walkForward: tests.walkForward ?? null, interval_calibration: tests.interval_calibration ?? null, brier: tests.brier ?? null } },
   snapshot_as_of: snapshot.as_of,
   watchlist_count: snapshot.watchlist.length,
   rows: board.map((row: any) => {
@@ -169,6 +169,11 @@ const radarOut = {
       farm_total_cost_usd: typeof row.farm_total_cost_usd === 'number' ? row.farm_total_cost_usd : null,
       farm_hours: typeof row.farm_hours === 'number' ? row.farm_hours : null,
       farm_tbill_usd: typeof row.farm_tbill_usd === 'number' ? row.farm_tbill_usd : null,
+      // The model's own per-row breakdown (conditional value, growth
+      // factor, age band, category offset, TVL tercile): the dashboard
+      // recomputes the implied value from it and shows the band, so it
+      // must travel with the row instead of being rebuilt from a prob.
+      model: row.model ?? null,
       farm_steps: (row.farm_steps as unknown[]).map(stepParts),
     };
   }),
