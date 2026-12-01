@@ -29,7 +29,7 @@ Kit：~/workspace/makefun/token-radar-01-kit/token-radar-01-kit/ （新鲜，bun
 - 模型文件：entry-token-radar/lib/model.ts（模型组写，唯一模型定义）。
 - 榜单：entry-token-radar/out/board.json 由 main.ts 生成；dashboard 读 data.js（main.ts 从同一 board 写出）。
 - data.js 格式（前端组与模型组共用，沿用 starter 的 dataScript 形状）：
-  `window.RADAR = { version, model: {name, constants, tests:{loo, walkForward, brier:{band, constant, tvl, base_rate, n}}}, snapshot_as_of, watchlist_count, rows: [ {rank, slug, name, category, chains, tvl_usd, change_7d, age_days, implied_value_usd, launch_prob, farm_verdict, farm_cost_usd_per_hour, farm_total_cost_usd, farm_hours, farm_tbill_usd, farm_steps:[{text,cost,time}] } ], live: [ {slug,name,symbol,mcap_usd} ] }`（v2：tests 加 brier，rows 加 farm 总成本/总耗时/T-bill 基准）
+  `window.RADAR = { version, model: {name, constants, tests:{loo, walkForward, brier:{band, constant, tvl, base_rate, n, band_tvl, variants}}}, snapshot_as_of, watchlist_count, rows: [ {rank, slug, name, category, chains, tvl_usd, change_7d, age_days, implied_value_usd, launch_prob, farm_verdict, farm_cost_usd_per_hour, farm_total_cost_usd, farm_hours, farm_tbill_usd, model:{conditional_value_usd, growth_pct, growth_factor, age_band, category_offset, tvl_tercile}, farm_steps:[{text,cost,time}] } ], live: [ {slug,name,symbol,mcap_usd,tvl_usd,change_7d} ] }`（v2：tests 加 brier，rows 加 farm 总成本/总耗时/T-bill 基准；v3：constants 加 category_offsets / launch_cells / launch_tvl_terciles，brier 加 band_tvl / variants，rows[].model 加 category_offset / tvl_tercile，live 加 tvl_usd / change_7d）
 - 派生值一律实时算，不存第二份。字段清单改动必须先改这份 CONTRACT。
 
 ## 文件归属（谁也不许动别人的文件）
