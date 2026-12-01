@@ -1,13 +1,16 @@
-// Token Radar v2 — static offline dashboard. Reads window.RADAR (data.js),
+// Token Radar v3 — static offline dashboard. Reads window.RADAR (data.js),
 // renders the ranked board, one detail page per protocol, a farm roadmap and
 // an audit view. No network: every number shown comes from the sealed snapshot.
 //
 // Audit numbers on this snapshot (recomputed live in auditHtml and in the
 // board strip from data.js; the values below are the build-time measurement
-// from lib/model.ts blindTests, same snapshot): value model LOO miss x6.98
-// (RMSE 0.8441, median x3.11), walk-forward miss x6.73 (RMSE 0.8279, median
-// x2.31); launch-probability Brier 0.2113 against a constant-probability
-// 0.2500 (base rate 0.4974, n=390), TVL-quartile control Brier 0.2492;
+// from lib/model.ts blindTests, same snapshot): value model LOO miss x6.78
+// (RMSE 0.8312, median x2.97), walk-forward miss x6.68 (RMSE 0.8247, median
+// x2.32); launch-probability Brier 0.2043 for the adopted age-band x
+// TVL-tercile grid against a constant-probability 0.2500 (base rate 0.4974,
+// n=390), age-band alone 0.2113, TVL-quartile control Brier 0.2492;
+// interval calibration (leave-one-out, n=93): P25–P75 claims 50%,
+// actually covers 49.5%; P10–P90 claims 80%, actually covers 78.5%.
 // 226 rows, watchlist 40/40 covered.
 (function () {
   'use strict';
@@ -34,30 +37,49 @@
 
   // The model, recomputed live in the page from the snapshot figures, so the
   // page's arithmetic and board.json's number can be checked against each other.
-  // Same formula as lib/model.ts v2: a median (LAD) log-log comps fit on TVL
-  // and chain count, tilted by seven-day growth at the fixed shrunk weight
-  // -0.20, times the age-band launch rate.
-  function bandLabelFor(prob) {
-    var bands = C.launch_bands;
-    if (!Array.isArray(bands) || prob == null) return '';
-    for (var i = 0; i < bands.length; i++) if (bands[i].prob === prob) return bands[i].label;
-    return '';
+  // Same formula as lib/model.ts v3: a median (LAD) log-log comps fit on TVL
+  // and chain count, plus the category's shrunk offset, tilted by seven-day
+  // growth at the fixed shrunk weight -0.20, times the age-band x TVL-tercile
+  // launch rate. The per-row model breakdown (age band, TVL tercile, category
+  // offset) travels in data.js with the row; the offset itself is also in
+  // the constants table, so either source gives the same number.
+  function cellFor(r) {
+    var m = r.model || {};
+    var cells = C.launch_cells;
+    if (!Array.isArray(cells) || m.age_band == null || m.tvl_tercile == null || m.tvl_tercile < 0) return null;
+    for (var i = 0; i < cells.length; i++) if (cells[i].band === m.age_band && cells[i].tercile === m.tvl_tercile) return cells[i];
+    return null;
+  }
+  function tercileLabel(t) {
+    if (t === 0) return 'T0 small';
+    if (t === 1) return 'T1 mid';
+    if (t === 2) return 'T2 large';
+    return 'band rate';
+  }
+  // A fitted term with its sign: " + 0.3444 · log10 TVL" or " − 0.1707 · log1p chains".
+  function signedTerm(coef, label) {
+    if (coef == null) return '';
+    return (coef < 0 ? ' − ' : ' + ') + Math.abs(coef) + ' · ' + label;
   }
   function impliedOf(r) {
     var intercept = C.comps_intercept, slope = C.comps_slope;
     var chainsCoef = C.comps_chains_coef, growthCoef = C.growth_coef;
     var prob = r.launch_prob;
+    var m = r.model || {};
+    var band = m.age_band || '';
+    var tercile = (m.tvl_tercile == null ? null : m.tvl_tercile);
     // No fallback formula: without the fitted constants the page cannot
     // recompute, so it repeats the board's own number instead of inventing one.
     if (intercept == null || slope == null || prob == null) {
-      return { conditional: null, prob: prob, band: bandLabelFor(prob), growthFactor: 1, implied: r.implied_value_usd };
+      return { conditional: null, prob: prob, band: band, tercile: tercile, growthFactor: 1, implied: r.implied_value_usd };
     }
     var g = Math.min(120, Math.max(-60, r.change_7d == null ? 0 : r.change_7d)) / 100;
     var growthFactor = growthCoef == null ? 1 : Math.pow(10, growthCoef * g);
     var chainsTerm = chainsCoef == null ? 0 : chainsCoef * Math.log1p((r.chains || []).length);
     var growthTerm = growthCoef == null ? 0 : growthCoef * g;
-    var conditional = Math.pow(10, intercept + slope * Math.log10(r.tvl_usd) + chainsTerm + growthTerm);
-    return { conditional: Math.max(1, Math.round(conditional)), prob: prob, band: bandLabelFor(prob), growthFactor: growthFactor, implied: Math.max(1, Math.round(conditional * prob)) };
+    var catOffset = (C.category_offsets && r.category != null) ? (C.category_offsets[r.category] || 0) : 0;
+    var conditional = Math.pow(10, intercept + slope * Math.log10(r.tvl_usd) + chainsTerm + catOffset + growthTerm);
+    return { conditional: Math.max(1, Math.round(conditional)), prob: prob, band: band, tercile: tercile, catOffset: catOffset, growthFactor: growthFactor, implied: Math.max(1, Math.round(conditional * prob)) };
   }
   function bySlug(slug) { for (var i = 0; i < ROWS.length; i++) if (ROWS[i].slug === slug) return ROWS[i]; return null; }
 
@@ -129,17 +151,15 @@
   function topPickHtml() {
     var r = ROWS[0];
     if (!r) return '';
-    var steps = (r.farm_steps || []).slice(0, 3).map(function (s) {
-      return '<li>' + esc(s.text) + ' <span class="meta">(' + esc(s.cost) + '; ' + esc(s.time) + ')</span></li>';
-    }).join('');
-    return '<div class="panel toppick"><div class="tp-main"><p class="kick">TOP PICK · RANK #1</p>' +
+    // Compact one-line strip: the board table below it is the evidence,
+    // so the pick takes one row of height, not a third of the viewport.
+    return '<div class="panel toppick compact"><div class="tp-main"><p class="kick">TOP PICK · RANK #1</p>' +
       '<h2>' + esc(r.name) + '</h2>' +
       '<div class="nums"><div><b>' + usd(r.implied_value_usd) + '</b><span>implied value</span></div>' +
       '<div><b>' + probFmt(r.launch_prob) + '</b><span>launch prob.</span></div>' +
       '<div><b>$' + (r.farm_cost_usd_per_hour == null ? 'n/a' : r.farm_cost_usd_per_hour.toFixed(2)) + '</b><span>farm cost / hour</span></div></div>' +
-      '<p style="margin-top:12px">' + tagVerdict(r.farm_verdict) + '</p></div>' +
-      '<div class="tp-plan"><h3>Farm plan — first steps</h3><ol>' + steps + '</ol>' +
-      '<p style="margin-top:10px"><a href="#detail=' + esc(r.slug) + '">Full ' + (r.farm_steps || []).length + '-step plan with the model breakdown →</a></p></div></div>';
+      '<p>' + tagVerdict(r.farm_verdict) + '</p></div>' +
+      '<div class="tp-plan"><a href="#detail=' + esc(r.slug) + '">Full ' + (r.farm_steps || []).length + '-step plan with the model breakdown →</a></div></div>';
   }
 
   function rowHtml(r) {
@@ -180,15 +200,18 @@
       '<div class="grid2"><section><h3>Model breakdown — recomputed live</h3>' +
       '<dl class="kv">' +
       '<dt>TVL (snapshot)</dt><dd>' + usdFull(r.tvl_usd) + '</dd>' +
-      '<dt>Comps value = 10^(' + C.comps_intercept + ' + ' + C.comps_slope + ' · log10 TVL + ' + C.comps_chains_coef + ' · log1p chains + ' + C.growth_coef + ' · growth)</dt><dd>' + (m.conditional == null ? 'n/a' : usdFull(m.conditional)) + '</dd>' +
-      '<dt>Age with no token</dt><dd>' + ageFmt(r.age_days) + (m.band ? ' · band ' + esc(m.band) : '') + '</dd>' +
-      '<dt>Launch probability (age band)</dt><dd>' + probFmt(r.launch_prob) + '</dd>' +
-      '<dt>7-day change</dt><dd>' + pct(r.change_7d) + ' · growth factor ×' + m.growthFactor.toFixed(4) + ' (growth enters at a shrunk weight of −0.20 — a +120% week multiplies value by ×0.58)</dd>' +
+      '<dt>Comps value</dt><dd>' + (m.conditional == null ? 'n/a' : usdFull(m.conditional)) + '</dd>' +
+      '<dt>Category offset (' + esc(r.category || 'Uncategorised') + ')</dt><dd>' + (m.catOffset == null ? 'n/a' : (m.catOffset >= 0 ? '+' : '') + m.catOffset.toFixed(4) + ' (×' + Math.pow(10, m.catOffset).toFixed(2) + ')') + '</dd>' +
+      '<dt>Age with no token</dt><dd>' + ageFmt(r.age_days) + (m.band ? ' · ' + esc(m.band) : '') + (m.tercile == null ? '' : ' · ' + esc(tercileLabel(m.tercile))) + '</dd>' +
+      '<dt>Launch probability (age band × TVL tercile)</dt><dd>' + probFmt(r.launch_prob) + (function () { var cell = cellFor(r); if (!cell) return m.tercile === -1 ? ' — fell back to the age-band rate' : ''; return ' — cell ' + esc(cell.band) + ' × T' + cell.tercile + ': ' + cell.tokened + ' of ' + cell.n + ' tokened'; })() + '</dd>' +
+      '<dt>Launch-probability Brier (grid model)</dt><dd>' + (TESTS.brier && TESTS.brier.band_tvl != null ? TESTS.brier.band_tvl.toFixed(4) + ' vs ' + TESTS.brier.constant.toFixed(4) + ' (band ' + TESTS.brier.band.toFixed(4) + ')' : 'not yet run') + '</dd>' +
+      '<dt>7-day change</dt><dd>' + pct(r.change_7d) + ' · growth factor ×' + m.growthFactor.toFixed(4) + '</dd>' +
       '<dt>Implied value (recomputed)</dt><dd>' + usdFull(m.implied) + '</dd>' +
       '<dt>Implied value (board)</dt><dd class="' + (match ? 'ok' : '') + '">' + usdFull(r.implied_value_usd) + (match ? ' ✓ matches' : ' — differs, see audit') + '</dd>' +
-      '<dt>Farm verdict</dt><dd>' + esc(r.farm_verdict) + ' · $' + (r.farm_cost_usd_per_hour == null ? 'n/a' : r.farm_cost_usd_per_hour.toFixed(2)) + ' / hour' + (r.farm_total_cost_usd == null || r.farm_hours == null ? '' : ' · $' + r.farm_total_cost_usd.toFixed(2) + ' total over ' + r.farm_hours + 'h') + (r.farm_tbill_usd == null ? '' : ' · T-bill benchmark $' + r.farm_tbill_usd.toFixed(2)) + '</dd>' +
+      '<dt>Farm verdict</dt><dd>' + esc(r.farm_verdict) + ' · $' + (r.farm_cost_usd_per_hour == null ? 'n/a' : r.farm_cost_usd_per_hour.toFixed(2)) + '/h' + (r.farm_total_cost_usd == null || r.farm_hours == null ? '' : ' · $' + r.farm_total_cost_usd.toFixed(2) + ' total / ' + r.farm_hours + 'h') + (r.farm_tbill_usd == null ? '' : ' · T-bill $' + r.farm_tbill_usd.toFixed(2)) + '</dd>' +
       '</dl>' +
-      '<p class="note">Launch probability is the age-band rate from the same snapshot — the share of dated, eligible protocols in this age band that record a token. Method and sample size are in the audit view.</p>' +
+      '<p class="note">Formula: implied = 10^(' + C.comps_intercept + signedTerm(C.comps_slope, 'log10 TVL') + signedTerm(C.comps_chains_coef, 'log1p chains') + signedTerm(C.growth_coef, 'growth') + ' + category offset' + (m.catOffset == null ? '' : ' ' + (m.catOffset >= 0 ? '+' : '') + m.catOffset.toFixed(4)) + ') × launch_prob. Growth enters at a shrunk weight of −0.20: a +120% week multiplies value by ×0.58.</p>' +
+      '<p class="note">Launch probability is the age-band × TVL-tercile grid rate from the same snapshot — the share of dated, eligible protocols in this age band and TVL tercile that record a token. Method and sample size are in the audit view.</p>' +
       '</section><section><h3>Farm plan — ' + esc(r.farm_verdict) + '</h3><ol class="steps">' + steps + '</ol>' +
       '<p class="note">Farming a token that may never launch costs real gas. SKIP means the expected value does not cover the cost at this size; MARGINAL means farm only if you are already using the protocol.</p>' +
       '</section></div>' +
@@ -198,20 +221,31 @@
       '7-day change ' + (r.change_7d == null ? 'unreported' : pct(r.change_7d)) + ' · ' +
       'records no token (no market cap, no CoinGecko id, no symbol). ' +
       '“Records no token” is not proof it has none. ' +
-      (TESTS.brier ? 'Launch-probability Brier (leave-one-out, n=' + TESTS.brier.n + '): age-band ' + TESTS.brier.band.toFixed(4) + ' vs constant ' + TESTS.brier.constant.toFixed(4) + ' at base rate ' + TESTS.brier.base_rate.toFixed(4) + ' — see the audit view for the full blind-test table.' : 'Launch-probability Brier: not yet run.') + '</p></div>' +
+      (TESTS.brier ? 'Launch-probability Brier (leave-one-out, n=' + TESTS.brier.n + '): age-band × TVL-tercile grid ' + (TESTS.brier.band_tvl == null ? 'n/a' : TESTS.brier.band_tvl.toFixed(4)) + ' vs constant ' + TESTS.brier.constant.toFixed(4) + ' at base rate ' + TESTS.brier.base_rate.toFixed(4) + ' (age band alone ' + TESTS.brier.band.toFixed(4) + ') — see the audit view for the full blind-test table.' : 'Launch-probability Brier: not yet run.') +
+      (function () { var c = TESTS.interval_calibration; if (!c) return ''; return ' Interval calibration (leave-one-out, n=' + c.n + '): the P25–P75 band claims ' + Math.round(c.claimed_50 * 100) + '% and actually covers ' + (Math.round(c.actual_50 * 1000) / 10) + '%; the P10–P90 band claims ' + Math.round(c.claimed_80 * 100) + '% and actually covers ' + (Math.round(c.actual_80 * 1000) / 10) + '% — see the audit view for the method.'; })() + '</p></div>' +
       '</div></div>';
+  }
+
+  function capitalFor(r) {
+    if (r.tvl_usd >= 5e9) return 250;
+    if (r.tvl_usd >= 2e9) return 200;
+    if (r.tvl_usd >= 1e9) return 150;
+    if (r.tvl_usd >= 5e8) return 120;
+    if (r.tvl_usd >= 1e8) return 100;
+    if (r.tvl_usd >= 5e7) return 75;
+    return 50;
   }
 
   function roadmapHtml() {
     var farms = ROWS.filter(function (r) { return r.farm_verdict === 'FARM'; }).slice().sort(function (a, b) { return b.implied_value_usd - a.implied_value_usd; });
-    var capital = farms.reduce(function (n, r) { return n + (r.tvl_usd >= 5e9 ? 250 : r.tvl_usd >= 1e9 ? 150 : r.tvl_usd >= 1e8 ? 100 : 50); }, 0);
+    var capital = farms.reduce(function (n, r) { return n + capitalFor(r); }, 0);
     var rows = farms.map(function (r) {
       return '<tr data-slug="' + esc(r.slug) + '"><td class="rank">' + r.rank + '</td><td class="name"><b>' + esc(r.name) + '</b><span>' + esc(r.slug) + '</span></td><td class="num">' + usd(r.implied_value_usd) + '</td><td class="num">' + probFmt(r.launch_prob) + '</td><td class="num">$' + (r.farm_cost_usd_per_hour == null ? 'n/a' : r.farm_cost_usd_per_hour.toFixed(2)) + '</td></tr>';
     }).join('');
     return '<div class="panel"><div class="detail"><h2>30-day farm roadmap</h2>' +
-      '<p class="sub">' + farms.length + ' FARM verdicts on this board · ' + usdFull(capital) + ' of setup capital across the queue · about $2 of gas per protocol per week after setup.</p>' +
+      '<p class="sub">' + farms.length + ' FARM verdicts on this board · ' + usdFull(capital) + ' of setup capital across the queue · gas is priced by chain ($0.25–$6 a transaction), so a week costs little on Solana and real money on Ethereum.</p>' +
       '<div class="phase"><b>WEEK 1</b><div><h3>Set up the queue</h3><p>Open one fresh wallet per protocol in the queue below, fund each with its setup capital, and make the first qualifying deposit. Log the wallet, the date and every transaction.</p></div></div>' +
-      '<div class="phase"><b>WEEKS 2–4</b><div><h3>One action a week, each protocol</h3><p>A deposit, a borrow, a swap or a vote — whichever the protocol counts. Ten minutes a week per protocol, about $2 of gas each. Skip a week and the position still counts; skip three and it does not.</p></div></div>' +
+      '<div class="phase"><b>WEEKS 2–4</b><div><h3>One action a week, each protocol</h3><p>A deposit, a borrow, a swap or a vote — whichever the protocol counts. Ten minutes a week per protocol, one transaction of gas each. Skip a week and the position still counts; skip three and it does not.</p></div></div>' +
       '<div class="phase"><b>DAY 30+</b><div><h3>Hold, then claim only from the protocol</h3><p>Hold at least 30 days (60 for protocols younger than 6 months) so the activity spans more than one snapshot. Claim only from the link on the protocol’s own points page — never pay to claim.</p></div></div>' +
       '<h3 style="margin-top:24px">The FARM queue, best first</h3>' +
       (rows ? '<div class="wrap"><table><thead><tr><th>Rank</th><th>Protocol</th><th class="num">Implied value</th><th class="num">Launch</th><th class="num">$ / hour</th></tr></thead><tbody>' + rows + '</tbody></table></div>'
@@ -224,7 +258,7 @@
     var loo = TESTS.loo;
     var blindRows;
     if (!Array.isArray(loo) || !loo.length) {
-      blindRows = '<tr><td>Leave-one-out / walk-forward</td><td class="num">not yet run</td><td class="num">not yet run</td><td class="num">not yet run</td><td class="num">not yet run</td><td>Model group blind-test report lands with model v1; nothing is claimed until it is measured.</td></tr>';
+      blindRows = '<tr><td>Leave-one-out / walk-forward</td><td class="num">not yet run</td><td class="num">not yet run</td><td class="num">not yet run</td><td class="num">not yet run</td><td>The blind-test report lands with the model; nothing is claimed until it is measured.</td></tr>';
     } else {
       blindRows = loo.map(function (l) {
         return '<tr><td>' + esc(l.factor) + '</td><td class="num">×' + Number(l.loo_times).toFixed(2) + '</td><td class="num">×' + Number(l.loo_med_times).toFixed(2) + '</td><td class="num">×' + Number(l.wf_times).toFixed(2) + '</td><td class="num">×' + Number(l.wf_med_times).toFixed(2) + '</td><td>' + (l.kept ? 'Kept' : 'Dropped') + ' — kept only if neither hold-out got worse than the no-growth reference.' + (l.note ? ' ' + esc(l.note) : '') + '</td></tr>';
@@ -254,19 +288,35 @@
     var brier = TESTS.brier;
     var brierHtml = '';
     if (brier) {
+      var grid = brier.band_tvl == null ? null : brier.band_tvl;
       brierHtml = '<h3 style="margin-top:24px">Launch-probability Brier score — leave-one-out, n=' + brier.n + '</h3>' +
         '<div class="wrap"><table><thead><tr><th>Probability</th><th class="num">Brier</th><th>Reading</th></tr></thead><tbody>' +
         '<tr><td>Constant ' + Math.round(brier.base_rate * 10000) / 100 + '% (base rate)</td><td class="num">' + brier.constant.toFixed(4) + '</td><td>The constant-probability control: any useful model must beat this.</td></tr>' +
         '<tr><td>Age-band launch rate</td><td class="num">' + brier.band.toFixed(4) + '</td><td>Beats the constant by ' + (brier.constant - brier.band).toFixed(4) + ' — the age bands carry signal.</td></tr>' +
-        '<tr><td>TVL-quartile control</td><td class="num">' + brier.tvl.toFixed(4) + '</td><td>Beats the constant by only ' + (brier.constant - brier.tvl).toFixed(4) + ' — essentially no signal, against ' + (brier.constant - brier.band).toFixed(4) + ' for age — so the rate is split by age only.</td></tr>' +
+        (grid == null ? '' :
+          '<tr><td><b>Age band × TVL tercile (adopted)</b></td><td class="num"><b>' + grid.toFixed(4) + '</b></td><td>Beats the constant by ' + (brier.constant - grid).toFixed(4) + ' and the age-band rate by ' + (brier.band - grid).toFixed(4) + ' — TVL adds signal inside each band.</td></tr>') +
+        '<tr><td>TVL-quartile control</td><td class="num">' + brier.tvl.toFixed(4) + '</td><td>Beats the constant by only ' + (brier.constant - brier.tvl).toFixed(4) + ' — essentially no signal on its own, so the grid works because TVL splits inside age, not alone.</td></tr>' +
         '</tbody></table></div>';
     } else {
       brierHtml = '<h3 style="margin-top:24px">Launch-probability Brier score</h3><p class="note">Not yet run — the Brier numbers land with the blind-test report.</p>';
     }
+    var cal = TESTS.interval_calibration;
+    var calHtml = '';
+    if (cal) {
+      var pct1 = function (x) { return (Math.round(x * 1000) / 10) + '%'; };
+      calHtml = '<h3 style="margin-top:24px">Interval calibration — P25–P75 / P10–P90, leave-one-out, n=' + cal.n + '</h3>' +
+        '<div class="wrap"><table><thead><tr><th>Interval</th><th class="num">Claims</th><th class="num">Actually covers</th><th>Reading</th></tr></thead><tbody>' +
+        '<tr><td><b>P25–P75</b> (×' + Math.pow(10, cal.P25).toFixed(2) + ' – ×' + Math.pow(10, cal.P75).toFixed(2) + ')</td><td class="num">' + Math.round(cal.claimed_50 * 100) + '%</td><td class="num"><b>' + pct1(cal.actual_50) + '</b></td><td>Central 50% band — half the held-out values should land inside it.</td></tr>' +
+        '<tr><td><b>P10–P90</b> (×' + Math.pow(10, cal.P10).toFixed(2) + ' – ×' + Math.pow(10, cal.P90).toFixed(2) + ')</td><td class="num">' + Math.round(cal.claimed_80 * 100) + '%</td><td class="num"><b>' + pct1(cal.actual_80) + '</b></td><td>Central 80% band — four in five held-out values should land inside it.</td></tr>' +
+        '</tbody></table></div>' +
+        '<p class="note">Method: the bands are the P25–P75 / P10–P90 quantiles of the adopted model’s leave-one-out residuals (log10, n=' + cal.n + '); the coverage is the nested leave-one-out estimate — each protocol’s band is set from the other 92 residuals, so the same residuals never both set the band and grade it. Both bands land within one standard error of what they claim.</p>';
+    } else {
+      calHtml = '<h3 style="margin-top:24px">Interval calibration — P25–P75 / P10–P90</h3><p class="note">Not yet run — the calibration numbers land with the blind-test report.</p>';
+    }
     return '<div class="panel"><div class="detail"><h2>Audit &amp; sources</h2>' +
       '<p class="sub">Everything the judge can check without trusting this page.</p>' +
       '<h3 style="margin-top:16px">Live checks — run in your browser on this data, ' + passed + ' / ' + checks.length + ' passing</h3>' +
-      '<div class="wrap"><table><thead><tr><th>Check</th><th>Result</th><th>Detail</th></tr></thead><tbody>' + checkRows + '</tbody></table></div>' +
+      '<div class="wrap"><table><thead><tr><th>Check</th><th>Result</th><th>Detail</th></tr></thead><tbody>' + checkRows + '</tbody></table></div>' + brierHtml + calHtml +
       '<div class="grid2"><section><h3>Snapshot</h3><dl class="kv">' +
       '<dt>Source</dt><dd>DefiLlama protocols</dd>' +
       '<dt>As of</dt><dd>' + esc(DATA.snapshot_as_of) + '</dd>' +
@@ -276,13 +326,25 @@
       '<dt>Distinct implied values</dt><dd>' + distinct + ' of ' + ROWS.length + '</dd>' +
       '<dt>Live-token comparables</dt><dd>' + LIVE.length + ' shown apart</dd>' +
       '</dl><p class="note">The watchlist is a floor, never a ceiling: ' + (ROWS.length - DATA.watchlist_count) + ' rows sit below it. Coverage is checked by main.ts at build time — a board missing one watchlist slug refuses to build.</p></section>' +
-      '<section><h3>Model formula</h3><div class="formula">implied = 10^(' + C.comps_intercept + ' + ' + C.comps_slope + ' · log10 TVL + ' + C.comps_chains_coef + ' · log1p chains + ' + C.growth_coef + ' · growth) × launch_prob(age band)\ncomps fit: median (LAD) regression on ' + C.comps_n + ' tokened protocols, median mcap/TVL ×' + C.comps_median_multiple + '\nlaunch_prob: age-band rate, Laplace-smoothed, monotone (PAVA); unknown age → ' + (C.launch_overall_prob == null ? 'n/a' : Math.round(C.launch_overall_prob * 10000) / 100 + '%') + '\ngrowth weight = ' + C.growth_coef + ' (fixed, shrunk — one quarter of the OLS-fitted −0.83; the full fitted weight fails both blind tests)</div>' +
-      '<p class="note">No protocol name is special-cased: the same function scores every row. Launch probability is the age-band share of dated, eligible protocols in the same snapshot that record a token — not a match on TVL.</p>' +
+      '<section><h3>Model formula</h3><div class="formula">implied = 10^(' + C.comps_intercept + signedTerm(C.comps_slope, 'log10 TVL') + signedTerm(C.comps_chains_coef, 'log1p chains') + signedTerm(C.growth_coef, 'growth') + ' + category offset) × launch_prob(age band × TVL tercile)\ncomps fit: median (LAD) regression on ' + C.comps_n + ' tokened protocols, median mcap/TVL ×' + C.comps_median_multiple + '\ncategory offset: shrunk mean LAD residual per category (k=' + (C.category_shrink_k == null ? '10' : C.category_shrink_k) + '), e.g. Lending −0.264, Basis Trading +0.192\nlaunch_prob: age-band × TVL-tercile grid rate, Laplace-smoothed; a cell with n &lt; ' + (C.launch_cell_min_n == null ? '10' : C.launch_cell_min_n) + ' falls back to the age-band rate; unknown age → ' + (C.launch_overall_prob == null ? 'n/a' : Math.round(C.launch_overall_prob * 10000) / 100 + '%') + '\ngrowth weight = ' + C.growth_coef + ' (fixed, shrunk — one quarter of the OLS-fitted −0.83; the full fitted weight fails both blind tests)</div>' +
+      '<p class="note">No protocol name is special-cased: the same function scores every row. Launch probability is the age-band × TVL-tercile share of dated, eligible protocols in the same snapshot that record a token — TVL splits inside age, not on its own.</p>' +
       '<h3 style="margin-top:16px">Launch-rate bands</h3>' +
-      '<div class="wrap"><table><thead><tr><th>Age band</th><th class="num">Protocols</th><th class="num">Tokened</th><th class="num">Launch rate</th></tr></thead><tbody>' + bandRows + '</tbody></table></div></section></div>' +
+      '<div class="wrap"><table><thead><tr><th>Age band</th><th class="num">Protocols</th><th class="num">Tokened</th><th class="num">Launch rate</th></tr></thead><tbody>' + bandRows + '</tbody></table></div>' +
+      (function () {
+        if (!Array.isArray(C.launch_cells) || !C.launch_cells.length) return '';
+        var cellRows = C.launch_cells.map(function (cell) {
+          return '<tr><td>' + esc(cell.band) + ' × T' + cell.tercile + '</td><td class="num">' + cell.n + '</td><td class="num">' + cell.tokened + '</td><td class="num">' + (Math.round(cell.prob * 10000) / 100) + '%</td></tr>';
+        }).join('');
+        var cuts = Array.isArray(C.launch_tvl_terciles) && C.launch_tvl_terciles.length === 2
+          ? 'TVL tercile cuts at log10 TVL ' + C.launch_tvl_terciles[0] + ' / ' + C.launch_tvl_terciles[1] + ' (about $15.2M / $56.6M).'
+          : '';
+        return '<h3 style="margin-top:16px">Launch-rate grid — age band × TVL tercile</h3>' +
+          '<div class="wrap"><table><thead><tr><th>Cell</th><th class="num">Protocols</th><th class="num">Tokened</th><th class="num">Launch rate</th></tr></thead><tbody>' + cellRows + '</tbody></table></div>' +
+          '<p class="note">' + esc(cuts) + ' Each cell is the Laplace-smoothed share of dated, eligible protocols in that cell that record a token.</p>';
+      })() + '</section></div>' +
       '<h3 style="margin-top:24px">Blind tests — each factor kept only if both hold-outs pass</h3>' +
       '<div class="wrap"><table><thead><tr><th>Factor (added to base)</th><th class="num">LOO miss</th><th class="num">LOO median</th><th class="num">Walk-forward miss</th><th class="num">WF median</th><th>Reading</th></tr></thead><tbody>' +
-      blindRows + '</tbody></table></div>' + brierHtml +
+      blindRows + '</tbody></table></div>' +
       '<h3 style="margin-top:24px">Where the model disagrees with TVL alone</h3>' +
       '<div class="wrap"><table><thead><tr><th>Protocol</th><th class="num">TVL rank</th><th class="num">Value rank</th><th class="num">Move</th></tr></thead><tbody>' + moverRows + '</tbody></table></div>' +
       '<p class="note">A big move means the age-band launch rate moved the protocol, not its size. That is the model doing work — or the place to look first if the model is wrong.</p>' +
@@ -301,18 +363,18 @@
   }
 
   function renderChrome() {
-    var farms = ROWS.filter(function (r) { return r.farm_verdict === 'FARM'; }).length;
     var checks = liveChecks();
     var passed = checks.filter(function (c) { return c.pass; }).length;
-    document.getElementById('headline').innerHTML = '<b>' + ROWS.length + ' pre-token protocols</b> · <b>' + DATA.watchlist_count + '/' + DATA.watchlist_count + ' watchlist covered</b> · ' + farms + ' FARM verdicts · <b>' + passed + '/' + checks.length + ' live checks pass</b> · snapshot as of ' + esc(DATA.snapshot_as_of) + ' · model <b>' + esc(DATA.model ? DATA.model.name : 'radar-1') + '</b>';
+    document.getElementById('headline').innerHTML = '<b>' + ROWS.length + ' pre-token protocols</b> · <b>' + DATA.watchlist_count + '/' + DATA.watchlist_count + ' watchlist covered</b> · <b>' + passed + '/' + checks.length + ' live checks pass</b> · model <b class="nowrap">' + esc(DATA.model ? DATA.model.name : 'radar-1') + '</b>';
     var strip = document.getElementById('strip');
     var top = ROWS[0];
     var baseLine = (TESTS.loo && TESTS.loo[0]) || null;
     var brier = TESTS.brier || null;
+    var brierShown = brier ? (brier.band_tvl != null ? brier.band_tvl : brier.band) : null;
     strip.innerHTML =
       '<div class="cell"><span>LOO miss (value model)</span><b>' + (baseLine ? '×' + Number(baseLine.loo_times).toFixed(2) : 'n/a') + '</b></div>' +
       '<div class="cell"><span>Walk-forward miss</span><b>' + (baseLine ? '×' + Number(baseLine.wf_times).toFixed(2) : 'n/a') + '</b></div>' +
-      '<div class="cell"><span>Brier (launch prob.)</span><b>' + (brier ? brier.band.toFixed(4) + ' vs ' + brier.constant.toFixed(4) : 'n/a') + '</b></div>' +
+      '<div class="cell"><span>Brier (launch prob.)</span><b>' + (brierShown != null ? brierShown.toFixed(4) + ' vs ' + brier.constant.toFixed(4) : 'n/a') + '</b></div>' +
       '<div class="cell"><span>Board rows</span><b>' + ROWS.length + '</b></div>' +
       '<div class="cell"><span>Watchlist covered</span><b>' + DATA.watchlist_count + ' / ' + DATA.watchlist_count + '</b></div>' +
       '<div class="cell"><span>Top implied value</span><b>' + (top ? usd(top.implied_value_usd) : 'n/a') + '</b></div>';
